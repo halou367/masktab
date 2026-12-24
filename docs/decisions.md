@@ -1984,3 +1984,17 @@ UI-10 加磁贴时写的是不带前缀的 `.acc { width: 88px; flex-direction: 
 - `Settings.Power`：空 = 节能（默认），`perf` = 性能。性能模式不做实例休眠（PERF-1 上限视为不限）、不丢标签页、内核不额外关功能。
 - 标签页闲置休眠（伴随扩展，keepalive 每 30 秒查一次）：每个实例保最近用过的 `tabKeep` 个标签页（默认 3，含每个窗口当前那个），其余闲置超过 `tabIdleMin` 分钟（默认 10）用 `chrome.tabs.discard` 丢弃，点开自动重新加载。不丢：出声的、填过表单的、固定的、非 http(s) 页。设置五分钟取一次。
 - 内核后台服务：节能模式下并进唯一的 `--disable-features`：OptimizationHints 系列、OptimizationGuide 模型下载/端侧模型、新标签页推荐流、SegmentationPlatform。都是网页读不到的浏览器自有服务，不改指纹；不关翻译（网页翻译要用）、不关组件更新（影响 Widevine 等）。实例下次启动生效。
+
+### MB-3 信箱内置微软直连收信（Graph API + IMAP XOAUTH2 回退）与极速等待新信（2026-12-24）
+
+- **背景**：旧版默认依赖第三方取件站 `https://email.nloop.cc/`，证书过期或服务波动时全部 Outlook / Hotmail 实例无法收信，且存在冷启动慢、卡密经第三方中转的问题。
+- **内置直连取件**（`internal/mailbox/outlook.go`、`internal/mailbox/code.go`，纯 Go 标准库、零第三方依赖）：
+  - `DefaultBase` 改为空字符串（`""` = 内置直连）；Outlook / Hotmail 遇到空地址、`direct`、`builtin` 或旧默认地址 `https://email.nloop.cc/` 自动走内置直连，老配置零操作即可恢复收信；填了其他自定义 `http(s)://...` 地址时仍走自定义取件接口（`POST {base}api/outlook/query`）。
+  - 主通道：用 `client_id` + `refresh_token` 直连微软 `consumers/oauth2/v2.0/token`（不传冲突的 `Mail.Read` scope，直接沿用原始 `Mail.ReadWrite` 授权，内存按账号 + scope 缓存至过期前 90 秒并做并发去重），再调用 Microsoft Graph API 拉取 `inbox` / `junkemail`。
+  - 回退通道：Graph 失败或无权限时自动换取 `IMAP.AccessAsUser.All` 令牌，直连 `outlook.office365.com:993` 走标准库 `TLS + IMAP4rev1 + AUTHENTICATE XOAUTH2`（`EXAMINE` 只读、批量 `UID FETCH`）；拨号强制复用调用方 `*http.Client` 的 `Transport.DialContext`（即代理实例仍走 `probe.DialSocks5`，严格遵守 R-1 不回落直连）。
+  - 内置多语言验证码提取（`ExtractCode`）：支持中 / 英 / 日 / 韩关键词与独立行验证码提取，自动过滤年份误判。
+- **及时收信优化**（`internal/core/mail.go`、`companion/ext/mail.js`）：
+  - 默认轮询间隔缩短为 1 分钟（`mailEveryDef = 1m`，`mailTick = 5s`）；偶发失败快速退避重试（15s → 30s → 分钟级）。
+  - 内置直连模式下并发拉取 `INBOX` 与 `Junk`（共享同一份令牌缓存），总耗时从几十秒降至 1~3 秒。
+  - 新增 `POST /api/mail/{id}/watch` 接口与信箱页“等验证码（10 秒自动收）”开关：开启后 3 分钟内每 10 秒自动拉取一次，及时推送新邮件和验证码通知。
+- **回退**：在信箱设置对话框的“取件地址”填入可用的自定义取件站 URL 即可随时切回中转模式。

@@ -58,10 +58,19 @@ func TestMailRoutesMask(t *testing.T) {
 	if m, ok := a.vault.MailOf("i1"); !ok || m.Refresh != testRT || m.Password != "pass-word-1" {
 		t.Fatalf("卡密要原样进密码库：%+v", m)
 	}
-	// 只改取件地址
+	// 只改取件地址：清空 = 切回内置直连（不依赖外部取件站）
 	code, out = do("PUT", "/api/mail/i1", `{"base":""}`)
-	if m, _ := a.vault.MailOf("i1"); code != 200 || m.Refresh != testRT || m.Base != "" || !strings.Contains(out, "email.nloop.cc") {
+	if m, _ := a.vault.MailOf("i1"); code != 200 || m.Refresh != testRT || m.Base != "" || !strings.Contains(out, `"direct":true`) || !strings.Contains(out, `"base":""`) {
 		t.Fatalf("只改取件地址：%d %s %+v", code, out, m)
+	}
+	// 开启与关闭“等待新信”极速轮询
+	code, out = do("POST", "/api/mail/i1/watch", `{}`)
+	if code != 200 || !strings.Contains(out, `"watching":true`) {
+		t.Fatalf("开启等待新信：%d %s", code, out)
+	}
+	code, out = do("POST", "/api/mail/i1/watch", `{"off":true}`)
+	if code != 200 || !strings.Contains(out, `"watching":false`) {
+		t.Fatalf("关闭等待新信：%d %s", code, out)
 	}
 	// /api/state 里每个实例只带摘要（State 用的就是 mailSums）
 	st, _ := json.Marshal(a.mailSums())

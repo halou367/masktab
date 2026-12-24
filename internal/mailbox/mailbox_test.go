@@ -129,10 +129,13 @@ func TestMergeDedup(t *testing.T) {
 }
 
 func TestNormBase(t *testing.T) {
-	for in, want := range map[string]string{"": DefaultBase, "https://email.nloop.cc": "https://email.nloop.cc/", "mail.example.com/x": "https://mail.example.com/x/", "http://127.0.0.1:8080/?a=1": "http://127.0.0.1:8080/"} {
+	for in, want := range map[string]string{"": DefaultBase, "direct": DefaultBase, "builtin": DefaultBase, "https://email.nloop.cc": "https://email.nloop.cc/", "mail.example.com/x": "https://mail.example.com/x/", "http://127.0.0.1:8080/?a=1": "http://127.0.0.1:8080/"} {
 		if got, err := NormBase(in); err != nil || got != want {
 			t.Errorf("NormBase(%q) = %q, %v", in, got, err)
 		}
+	}
+	if !IsDirectBase("") || !IsDirectBase("direct") || !IsDirectBase("https://email.nloop.cc") || !IsDirectBase("https://email.nloop.cc/") || IsDirectBase("https://mail.example.com/") {
+		t.Fatal("IsDirectBase 判断不对")
 	}
 	for _, bad := range []string{"ftp://x.com", "https://u:p@x.com", "://"} {
 		if _, err := NormBase(bad); err == nil {

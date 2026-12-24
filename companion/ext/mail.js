@@ -11,7 +11,11 @@ import { api } from './api.js';
 import { h, icon, ibtn, toast, run, appBar, sec, row, pill, overlay, confirmDlg, choose } from './ui.js';
 import { openInst, launching } from './menu.js';
 
-export const DEFAULT_BASE = 'https://email.nloop.cc/';
+export const DEFAULT_BASE = '';
+const isDirectBase = (b) => {
+  const s = String(b || '').trim().toLowerCase();
+  return !s || s === 'direct' || s === 'builtin' || /^https?:\/\/email\.nloop\.cc\/?$/.test(s);
+};
 
 // ---------- 卡密识别（和 Go 的 mailbox.ParseCard 同一套规则，只用来预览） ----------
 const stripQ = (s) => String(s || '').replace(/^["'“”‘’]+|["'“”‘’]+$/g, '').trim();
@@ -89,7 +93,8 @@ export function mailSetup(c, inst, cur) {
   return new Promise((res) => {
     const set = !!cur?.set;
     const ta = h('textarea', { rows: 3, class: 'mono', spellcheck: 'false', autocomplete: 'off', 'aria-label': '卡密', placeholder: set ? '留空 = 卡密不变；粘贴新的一行就换掉' : 'email----password----client_id----refresh_token\n或者只写一个 @icloud.com 邮箱' });
-    const base = h('input', { class: 'field', 'aria-label': '取件地址', value: cur?.base || DEFAULT_BASE, placeholder: DEFAULT_BASE });
+    const curBase = cur?.kind === 'icloud' ? (cur?.base || '') : (isDirectBase(cur?.base) ? '' : (cur?.base || ''));
+    const base = h('input', { class: 'field', 'aria-label': '取件地址', value: curBase, placeholder: '留空 = 内置直连微软收信（推荐）' });
     const hint = h('div', { class: 'note mhint' });
     const upd = () => { const v = ta.value.trim(), p = v && parseCard(v); hint.textContent = !v ? (set ? `现在：${cur.email}（${cur.kind === 'icloud' ? 'iCloud' : 'Outlook'}）` : '一行一个卡密，导入邮箱时也能整批粘贴') : p ? `认出来了：${p.email} · ${p.kind === 'icloud' ? 'iCloud' : 'Outlook'}` : '认不出：Outlook 要四段（用 ---- 隔开），iCloud 只写邮箱'; hint.classList.toggle('bad', !!v && !p); };
     ta.addEventListener('input', upd); upd();
@@ -102,10 +107,10 @@ export function mailSetup(c, inst, cur) {
       done(true);
     }, '信箱已保存');
     const o = overlay(h('div', { class: 'dlg mset', role: 'dialog' }, h('h3', {}, `#${inst.no} 的信箱`),
-      h('div', { class: 'note' }, '卡密存进加密的密码库，只有核心服务拿得到；下面默认遮住，点眼睛才显示。收信走这个实例自己的线路。'),
+      h('div', { class: 'note' }, '卡密存进加密的密码库，只有核心服务拿得到；下面默认遮住，点眼睛才显示。Outlook / Hotmail 默认内置直连微软收信，收信走这个实例自己的线路。'),
       set && cardFields(inst, cur),
       h('label', { class: 'mlbl' }, '卡密'), ta, hint,
-      h('label', { class: 'mlbl' }, '取件地址'), base,
+      h('label', { class: 'mlbl' }, '取件地址（留空即内置直连）'), base,
       h('div', { class: 'acts' }, set && h('button', { class: 'btn danger', onclick: async () => { if (await confirmDlg('清除这个实例的卡密？', '收到的信也一起清掉。实例和账号不动。', '清除', true)) run(async () => { await api('DELETE', `/api/mail/${inst.id}`); done(true); }, '已清除'); } }, '清除'),
         h('span', { class: 'grow' }), h('button', { class: 'btn', onclick: () => done(false) }, '取消'), h('button', { class: 'btn fill', onclick: save }, '保存'))));
     o.sc.addEventListener('dismiss', () => res(false));
@@ -309,6 +314,14 @@ export function mailView(c, id, key) {
   h('span', { class: 'macts' },
     ibtn(m.unread ? 'check' : 'mail', m.unread ? '标为已读' : '标为未读', (e) => { e.stopPropagation(); markRead(c, id, [m.key], !m.unread); }),
     ibtn('trash', '删除（只在本机不显示）', (e) => { e.stopPropagation(); hideMails(c, id, [m.key]); })));
+  const watching = !!d.watchUntil && d.watchUntil > Date.now();
+  const watchLeft = watching ? Math.max(1, Math.ceil((d.watchUntil - Date.now()) / 1000)) : 0;
+  if (watching && s?.k !== 'busy') tick = setTimeout(() => { if (S.id === id) c.render(); }, 1000);
+  const toggleWatch = () => run(async () => {
+    await api('POST', `/api/mail/${id}/watch`, watching ? { off: true } : {});
+    await loadBox(c, id, true);
+  }, watching ? '已关闭极速收信' : '已开启极速收信：3 分钟内每 10 秒自动收一次');
+  const modeTx = !icloud && (d.direct || isDirectBase(d.base)) ? '内置直连微软收信（Graph + IMAP）' : `取件地址：${d.base || '未设置'}`;
   return [bar,
     h('div', { class: 'mhead' }, h('span', { class: 'el mono', title: d.email }, d.email), h('span', { class: 'tag g' }, icloud ? 'iCloud' : 'Outlook'), subTx),
     stat,
@@ -318,9 +331,10 @@ export function mailView(c, id, key) {
     !icloud && !q && h('div', { class: 'mtabs' }, pill([tab('INBOX', '收件箱'), tab('Junk', '垃圾箱')], S.folder, (v) => { S.folder = v; S.sel.clear(); c.render(); })),
     shown.length ? h('div', { class: 'mlist' + (S.sel.size ? ' picking' : '') }, shown.map(rowOf))
       : h('div', { class: 'empty' }, q ? '没有找到' : !d.mails.length && s.k === 'off' ? '本机还没存下这个信箱的信，打开实例后自动收' : d.lastAt ? (S.folder === 'Junk' ? '垃圾箱是空的' : '收件箱是空的') : '还没收过信'),
-    h('div', { class: 'foot noic' }, `每 ${d.every || 2} 分钟收一次 · `, h('button', { class: 'lk', onclick: async () => { const v = await choose('收信间隔', [['1', '1 分钟'], ['2', '2 分钟（默认）'], ['5', '5 分钟'], ['10', '10 分钟'], ['30', '30 分钟']], String(d.every || 2)); if (v) run(async () => { await api('PATCH', '/api/settings', { mailPollMin: Number(v) }); await loadBox(c, id, true); }, '已修改收信间隔'); } }, '改间隔'),
+    h('div', { class: 'foot noic' }, `每 ${d.every || 1} 分钟收一次 · `, h('button', { class: 'lk', onclick: async () => { const v = await choose('收信间隔', [['1', '1 分钟（默认）'], ['2', '2 分钟'], ['5', '5 分钟'], ['10', '10 分钟'], ['30', '30 分钟']], String(d.every || 1)); if (v) run(async () => { await api('PATCH', '/api/settings', { mailPollMin: Number(v) }); await loadBox(c, id, true); }, '已修改收信间隔'); } }, '改间隔'),
+      canFetch && [' · ', h('button', { class: 'lk', onclick: toggleWatch }, watching ? `等待新信中（剩 ${watchLeft} 秒，点此停止）` : '等验证码（10 秒自动收）')],
       ' · 远程图片：', h('button', { class: 'lk', onclick: async () => { const v = await choose('邮件里的远程图片', [['always', '总是加载（默认）'], ['ask', '询问（点了才加载，发件人看不出你打开过）']], d.images || 'always'); if (v && v !== (d.images || 'always')) run(async () => { await api('PATCH', '/api/settings', { mailImages: v === 'ask' ? 'ask' : '' }); await loadBox(c, id, true); }, '已修改'); } }, d.images === 'ask' ? '询问' : '总是加载'),
-      h('br'), '只在这个实例开着、线路通的时候收新信，收信走这个实例自己的线路；收到的信加密存在本机，实例关着也能看。取件地址：', d.base)];
+      h('br'), '只在这个实例开着、线路通的时候收新信，收信走这个实例自己的线路；收到的信加密存在本机，实例关着也能看。', modeTx)];
 }
 
 function detail(c, id, d, inst) {

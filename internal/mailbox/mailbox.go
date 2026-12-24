@@ -1,10 +1,10 @@
-// Package mailbox 是实例的“信箱”（decisions MB-1）：卡密解析、取件接口、按邮件 id 去重、卡密脱敏。纯逻辑 + 一个 HTTP 客户端，
-// 不知道实例、代理和密码库；核心服务（internal/core/mail.go）负责把卡密从密码库取出来、挑走哪条线路、定时轮询。
+// Package mailbox 是实例的“信箱”（decisions MB-1 / MB-3）：卡密解析、内置微软直连收信（Graph API + IMAP XOAUTH2 回退）与可选自定义取件站、按邮件 id 去重、验证码识别、卡密脱敏。
+// 纯逻辑 + 标准库网络客户端，不知道实例、代理和密码库；核心服务（internal/core/mail.go）负责把卡密从密码库取出来、挑走哪条线路、定时轮询。
 //
-// 取件接口照 https://email.nloop.cc/ 的前端（app.js）：
-//   - Outlook / Hotmail：POST {base}/api/outlook/query，{email, password, client_id, refresh_token, mailbox: INBOX | Junk, mode: latest | all, top}
-//   - iCloud：POST {base}/api/icloud/query，{email}
-//   - 返回 {ok, mails: [{id, subject, from, to, receivedAt, preview, body, htmlBody, verificationCode}]}；失败时 ok=false，原因在 error 或 detail。
+// 收信方式：
+//   - Outlook / Hotmail 默认内置直连（base 为空或历史默认地址 https://email.nloop.cc/）：优先微软 Graph API，失败自动回退 IMAP XOAUTH2；
+//   - Outlook / Hotmail 若填了自定义取件地址（http(s)://...）：POST {base}/api/outlook/query；
+//   - iCloud：POST {base}/api/icloud/query，{email}（需填写可用的取件地址）。
 //
 // 卡密（一行一个）：email----password----client_id----refresh_token（Outlook）；只写一个 @icloud.com（@me.com、@mac.com）邮箱 = iCloud。
 // 解析规则照 app.js 的 parseAccounts：整行 trim；有 ---- 就按它切，每段 trim、去掉首尾引号，至少 4 段，第 4 段之后的再用 ---- 接回去当 refresh_token。
@@ -27,8 +27,24 @@ import (
 	"time"
 )
 
-// DefaultBase 是默认的取件地址（可以按实例改）。
-const DefaultBase = "https://email.nloop.cc/"
+// DefaultBase 为空 = 内置直连（Outlook / Hotmail 直接连微软 Graph API + IMAP XOAUTH2，不依赖外部取件站）。
+// LegacyRelayBase 是旧版本默认的外部取件站，用于自动兼容老配置（Outlook 遇到它自动切回内置直连）。
+const (
+	DefaultBase     = ""
+	LegacyRelayBase = "https://email.nloop.cc/"
+)
+
+// IsDirectBase 判断取件地址是否代表“内置直连”（空、direct、builtin，或旧版已失效的默认取件站）。
+func IsDirectBase(s string) bool {
+	t := strings.ToLower(strings.TrimSpace(s))
+	if t == "" || t == "direct" || t == "builtin" {
+		return true
+	}
+	if !strings.HasSuffix(t, "/") {
+		t += "/"
+	}
+	return t == LegacyRelayBase
+}
 
 // Card 是一张卡密。Kind：outlook | icloud。
 type Card struct {
@@ -147,10 +163,10 @@ func (c Card) Redact(s string) string {
 	return s
 }
 
-// NormBase 规范取件地址：空 = 默认；只认 http / https；结尾补 /。
+// NormBase 规范取件地址：空 / direct / builtin = 内置直连（""）；其余只认 http / https，结尾补 /。
 func NormBase(s string) (string, error) {
 	s = strings.TrimSpace(s)
-	if s == "" {
+	if s == "" || strings.EqualFold(s, "direct") || strings.EqualFold(s, "builtin") {
 		return DefaultBase, nil
 	}
 	if !strings.Contains(s, "://") {
@@ -240,10 +256,17 @@ func Query(ctx context.Context, hc *http.Client, base string, c Card, folder str
 	if err != nil {
 		return nil, err
 	}
+	// Outlook / Hotmail 默认内置直连微软官方接口（历史默认取件站 email.nloop.cc 也自动切到内置直连）
+	if c.Kind == "outlook" && IsDirectBase(base) {
+		return queryOutlookDirect(ctx, hc, c, folder, top)
+	}
 	var path string
 	var body any
 	switch c.Kind {
 	case "icloud":
+		if base == "" {
+			return nil, errors.New("取件失败：iCloud 信箱请填写可用的第三方取件地址")
+		}
 		path, body, folder = "api/icloud/query", map[string]any{"email": c.Email}, "INBOX"
 	case "outlook":
 		if folder != "Junk" {
@@ -298,6 +321,9 @@ func Query(ctx context.Context, hc *http.Client, base string, c Card, folder str
 	}
 	for i := range out.Mails {
 		out.Mails[i].Folder = folder
+		if out.Mails[i].Code == "" {
+			out.Mails[i].Code = ExtractCode(out.Mails[i].Subject, out.Mails[i].Body, out.Mails[i].HTMLBody)
+		}
 	}
 	return out.Mails, nil
 }

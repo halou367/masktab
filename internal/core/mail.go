@@ -22,6 +22,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/halou367/masktab/internal/mailbox"
@@ -31,13 +32,15 @@ import (
 )
 
 const (
-	mailEveryDef = 2 * time.Minute  // 默认收信间隔（设置里可改：Settings.MailPollMin）
-	mailTick     = 15 * time.Second // 轮询循环最迟多久看一次“谁到点了”（状态一变会被叫醒，见 bumpLocked → mailPoke）
-	mailGap      = time.Second      // 两轮之间至少隔多久（状态一秒变好几次时别空转）
-	mailRecent   = 10 * time.Minute // 第一次收信时，多近的信算未读
-	mailTop      = 20               // 每个文件夹取最新的多少封
-	// 取件接口第一次查一个邮箱要先换令牌、连 Graph，实测 40 多秒（之后两三秒）：30 秒的超时让第一次收信必定失败（超时 / EOF）
-	mailHTTPTimeout = 90 * time.Second
+	mailEveryDef  = 1 * time.Minute  // 默认收信间隔（设置里可改：Settings.MailPollMin）
+	mailWatchStep = 10 * time.Second // 开启“等待新信”时的极速轮询间隔
+	mailWatchTTL  = 3 * time.Minute  // 单次“等待新信”持续时长
+	mailTick      = 5 * time.Second  // 轮询循环最迟多久看一次“谁到点了”（状态一变会被叫醒，见 bumpLocked → mailPoke）
+	mailGap       = time.Second      // 两轮之间至少隔多久（状态一秒变好几次时别空转）
+	mailRecent    = 10 * time.Minute // 第一次收信时，多近的信算未读
+	mailTop       = 20               // 每个文件夹取最新的多少封
+	// 内置直连 Graph / IMAP 通常 1~3 秒完成；保留 60 秒上限兼顾自定义取件站与慢代理线路
+	mailHTTPTimeout = 60 * time.Second
 	mailKeep        = 1000 // 每个实例最多记多少个“见过的信”
 	mailFailShow    = 3    // 连续失败几次才在界面上报错（偶发的一次两次不吓人，下一轮自己会再收）
 )
@@ -60,16 +63,17 @@ type mailBox struct {
 	Email  string          `json:"email"`            // 这些记录属于哪个邮箱（换了卡密就清掉重来）
 	LastAt int64           `json:"lastAt,omitempty"` // 上一次收成功的时刻
 
-	lastErr string         // 上一次没收成的原因（已脱敏）；不落盘
-	fails   int            // 连续没收成几次（收成功清零）
-	mails   []mailbox.Mail // 收到的信（新的在前）；落在加密缓存里
-	loaded  bool           // 加密缓存读过了
-	busy    bool
-	since   time.Time // 这次收信从什么时候开始
-	step    string    // 正在收哪个文件夹（“收件箱 1/2”）
-	nextAt  time.Time // 下一次后台收信的时刻
-	ready   bool      // 上一轮看的时候线路是不是通的（刚通就马上收一次）
-	via     string    // 上一次走的哪条路（给界面看）
+	lastErr    string         // 上一次没收成的原因（已脱敏）；不落盘
+	fails      int            // 连续没收成几次（收成功清零）
+	mails      []mailbox.Mail // 收到的信（新的在前）；落在加密缓存里
+	loaded     bool           // 加密缓存读过了
+	busy       bool
+	since      time.Time // 这次收信从什么时候开始
+	step       string    // 正在收哪个文件夹（“收件箱 1/2”或“收件箱 / 垃圾箱”）
+	nextAt     time.Time // 下一次后台收信的时刻
+	watchUntil time.Time // “等待新信”极速轮询截止时刻（每 10 秒查一次）
+	ready      bool      // 上一轮看的时候线路是不是通的（刚通就马上收一次）
+	via        string    // 上一次走的哪条路（给界面看）
 }
 
 func (b *mailBox) knownSet() map[string]bool {
@@ -263,27 +267,63 @@ func (a *App) mailFetch(id string, manual bool) (int, error) {
 	if card.Kind == "icloud" {
 		folders = []string{"INBOX"}
 	}
+	directMode := card.Kind == "outlook" && mailbox.IsDirectBase(cred.Base)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*mailHTTPTimeout+10*time.Second)
 	defer cancel()
 	got := map[string][]mailbox.Mail{}
 	var errs []string
-	for i, f := range folders {
-		if len(folders) > 1 {
-			a.mailMu.Lock()
-			b.step = folderName[f] + " " + strconv.Itoa(i+1) + "/" + strconv.Itoa(len(folders))
-			a.mailMu.Unlock()
-			a.bump("state", id)
-		}
+	queryOne := func(f string) ([]mailbox.Mail, error) {
 		ms, err := mailbox.Query(ctx, hc, cred.Base, card, f, mailTop)
 		if err != nil && ctx.Err() == nil && !strings.HasPrefix(err.Error(), "取件失败") { // 线路偶尔握手失败 / 传一半断开：隔两秒再试一次
 			time.Sleep(2 * time.Second)
 			ms, err = mailbox.Query(ctx, hc, cred.Base, card, f, mailTop)
 		}
-		if err != nil {
-			errs = append(errs, card.Redact(err.Error()))
-			continue
+		return ms, err
+	}
+	if directMode && len(folders) > 1 {
+		// 内置直连并发拉取收件箱与垃圾箱（内部共享同一份 OAuth2 令牌缓存），速度翻倍
+		a.mailMu.Lock()
+		b.step = "收件箱 / 垃圾箱"
+		a.mailMu.Unlock()
+		a.bump("state", id)
+		type res struct {
+			folder string
+			mails  []mailbox.Mail
+			err    error
 		}
-		got[f] = ms
+		results := make([]res, len(folders))
+		var wg sync.WaitGroup
+		for i, f := range folders {
+			wg.Add(1)
+			go func(idx int, folder string) {
+				defer wg.Done()
+				ms, err := queryOne(folder)
+				results[idx] = res{folder: folder, mails: ms, err: err}
+			}(i, f)
+		}
+		wg.Wait()
+		for _, r := range results {
+			if r.err != nil {
+				errs = append(errs, card.Redact(r.err.Error()))
+				continue
+			}
+			got[r.folder] = r.mails
+		}
+	} else {
+		for i, f := range folders {
+			if len(folders) > 1 {
+				a.mailMu.Lock()
+				b.step = folderName[f] + " " + strconv.Itoa(i+1) + "/" + strconv.Itoa(len(folders))
+				a.mailMu.Unlock()
+				a.bump("state", id)
+			}
+			ms, err := queryOne(f)
+			if err != nil {
+				errs = append(errs, card.Redact(err.Error()))
+				continue
+			}
+			got[f] = ms
+		}
 	}
 
 	every := a.mailEvery()
@@ -291,13 +331,25 @@ func (a *App) mailFetch(id string, manual bool) (int, error) {
 	b = a.mailBoxLocked(id)
 	b.busy, b.step = false, ""
 	now := time.Now()
+	nextWait := every
+	if now.Before(b.watchUntil) && mailWatchStep < nextWait {
+		nextWait = mailWatchStep
+	}
 	fail := func(msg string) {
 		b.fails++
 		b.lastErr = msg
-		// 没收成：别等一整个间隔（可能是 30 分钟），按失败次数退避，最多一个间隔
-		wait := time.Duration(b.fails) * time.Minute
-		if wait > every {
-			wait = every
+		// 偶发失败快速重试：第 1 次 15 秒、第 2 次 30 秒，之后按分钟退避（上限为当前轮询间隔）
+		var wait time.Duration
+		switch b.fails {
+		case 1:
+			wait = 15 * time.Second
+		case 2:
+			wait = 30 * time.Second
+		default:
+			wait = time.Duration(b.fails-2) * time.Minute
+		}
+		if wait > nextWait {
+			wait = nextWait
 		}
 		b.nextAt = now.Add(wait)
 	}
@@ -372,6 +424,7 @@ func (a *App) mailFetch(id string, manual bool) (int, error) {
 		fail("部分文件夹没收成：" + errs[0])
 	} else {
 		b.fails, b.lastErr = 0, ""
+		b.nextAt = now.Add(nextWait)
 	}
 	a.mailSaveLocked()
 	a.mailCacheSave(id, b)
@@ -413,7 +466,11 @@ func (a *App) mailRound() {
 			b.ready = false
 		}
 		if due {
-			b.nextAt = now.Add(every)
+			step := every
+			if now.Before(b.watchUntil) && mailWatchStep < step {
+				step = mailWatchStep
+			}
+			b.nextAt = now.Add(step)
 		}
 		a.mailMu.Unlock()
 		if due {
@@ -541,11 +598,12 @@ func (a *App) mailView(id string) map[string]any {
 		imgs = "always"
 	}
 	if !ok {
-		return map[string]any{"set": false, "base": mailbox.DefaultBase, "every": every, "images": imgs, "mails": []mailItem{}}
+		return map[string]any{"set": false, "base": mailbox.DefaultBase, "direct": true, "every": every, "images": imgs, "mails": []mailItem{}}
 	}
 	base := cred.Base
-	if base == "" {
-		base = mailbox.DefaultBase
+	direct := cred.Kind == "outlook" && mailbox.IsDirectBase(base)
+	if direct {
+		base = ""
 	}
 	a.mailMu.Lock()
 	defer a.mailMu.Unlock()
@@ -566,8 +624,11 @@ func (a *App) mailView(id string) map[string]any {
 			items = append(items, mailItem{Key: m.Key(), Folder: m.Folder, From: clean(m.From), Subject: clean(m.Subject), At: m.ReceivedAt, Preview: cut(clean(p), 140), Code: m.Code, Unread: b.isUnread(m.Key())})
 		}
 	}
-	v := map[string]any{"set": true, "kind": cred.Kind, "email": cred.Email, "card": toCard(cred).Mask(), "base": base, "every": every, "images": imgs,
+	v := map[string]any{"set": true, "kind": cred.Kind, "email": cred.Email, "card": toCard(cred).Mask(), "base": base, "direct": direct, "every": every, "images": imgs,
 		"unread": len(b.unreadKeys()), "lastAt": b.LastAt, "via": b.via, "busy": b.busy, "step": b.step, "line": line, "why": why, "fails": b.fails, "mails": items}
+	if time.Now().Before(b.watchUntil) {
+		v["watchUntil"] = b.watchUntil.UnixMilli()
+	}
 	if b.busy {
 		v["since"] = b.since.UnixMilli()
 	}
@@ -595,7 +656,7 @@ func (a *App) mailSet(id string, card, base *string) error {
 		if err != nil {
 			return err
 		}
-		if nb == mailbox.DefaultBase {
+		if nb == mailbox.DefaultBase || (m.Kind == "outlook" && mailbox.IsDirectBase(nb)) {
 			nb = ""
 		}
 		m.Base = nb
@@ -693,7 +754,7 @@ func (a *App) mailRoutes(mux *http.ServeMux) {
 		w.Header().Set("Cache-Control", "no-store")
 		reply(w, map[string]any{"kind": m.Kind, "email": m.Email, "password": m.Password, "clientId": m.ClientID, "refresh": m.Refresh}, nil)
 	})
-	// 立即收信：等收完再回（最多约三分钟：取件站第一次查一个邮箱要四十多秒），回的是收完以后的列表；added = 这次新来几封
+	// 立即收信：等收完再回，回的是收完以后的列表；added = 这次新来几封
 	mux.HandleFunc("POST /api/mail/{id}/fetch", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 		if !ok(w, id) {
@@ -705,12 +766,48 @@ func (a *App) mailRoutes(mux *http.ServeMux) {
 			return
 		}
 		every := a.mailEvery()
+		now := time.Now()
 		a.mailMu.Lock()
-		a.mailBoxLocked(id).nextAt = time.Now().Add(every)
+		bx := a.mailBoxLocked(id)
+		step := every
+		if now.Before(bx.watchUntil) && mailWatchStep < step {
+			step = mailWatchStep
+		}
+		bx.nextAt = now.Add(step)
 		a.mailMu.Unlock()
 		v := a.mailView(id)
 		v["added"] = n
 		reply(w, v, nil)
+	})
+	// 等待新信（极速轮询）：开启后 3 分钟内每 10 秒自动收一次，方便等验证码；off = true 关闭
+	mux.HandleFunc("POST /api/mail/{id}/watch", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if !ok(w, id) {
+			return
+		}
+		var b struct{ Off bool }
+		_ = body(r, &b)
+		now := time.Now()
+		a.mailMu.Lock()
+		bx := a.mailBoxLocked(id)
+		if b.Off {
+			bx.watchUntil = time.Time{}
+		} else {
+			bx.watchUntil = now.Add(mailWatchTTL)
+			if !bx.busy {
+				bx.nextAt = time.Time{}
+			}
+		}
+		until := int64(0)
+		if now.Before(bx.watchUntil) {
+			until = bx.watchUntil.UnixMilli()
+		}
+		a.mailMu.Unlock()
+		if !b.Off {
+			a.mailPoke()
+		}
+		a.bump("state", id)
+		reply(w, map[string]any{"watching": until > 0, "watchUntil": until}, nil)
 	})
 	// 一封信的全部内容（正文 HTML / 纯文字）；看了就算读过。读的是缓存：实例关着也能看
 	mux.HandleFunc("GET /api/mail/{id}/msg", func(w http.ResponseWriter, r *http.Request) {
