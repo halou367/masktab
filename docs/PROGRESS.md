@@ -791,3 +791,7 @@ v0.1.55 只套了 UI-9 的四条规则，页面还是旧样子，需求方不认
 - go test ./internal/...、GOOS=windows go vet 通过（沙箱 linux）；tabIdlePlan 用 node 单测通过。Windows 开发机实测见下一条。
 - Windows 开发机实测（d3fbc04，1 个实例 12 个标签页，测试时闲置时间临时设 1 分钟）：节能模式 100 秒后丢弃 7 个、保留最近 3 个 + 扩展页；22→18 进程，专用内存 1416→978 MB（-31%），工作集 2261→1589 MB。节能模式启动参数带后台服务开关，切性能模式重启后不带。设置已恢复默认。真机未测。
 - 对照（同一实例，闲置 1 分钟）：性能模式 18 标签 0 休眠、28 进程、专用 1921 MB；节能模式 24 标签 19 休眠、15 进程、900 MB。
+
+## 信箱内置微软直连收信与及时收信（2026-12-24，MB-3）
+- 做了：Outlook / Hotmail 信箱改由核心服务内置直连微软官方接口（优先 Microsoft Graph API，失败自动回退纯 Go 标准库 `TLS + IMAP4rev1 + AUTHENTICATE XOAUTH2`），不再依赖已失效的第三方取件站 `email.nloop.cc`；所有请求与 IMAP 拨号强制复用实例代理通道（R-1）；内置多语言验证码自动提取；收件箱与垃圾箱并发拉取、默认轮询缩至 1 分钟、新增 `POST /api/mail/{id}/watch` 及信箱页「等验证码（10 秒自动收）」极速模式。
+- 验证：真实 Hotmail 账号直连 Graph（3.0s / 缓存命中 275ms）与 IMAP XOAUTH2 回退均成功拉取并提取验证码；`internal/mailbox`（10 项）、`internal/core`（7 项）单测、Linux/Windows `go vet` 及 GitHub Actions（快检查、两端页面检查、Linux 无头冒烟，run `51538601982`）全部通过。
